@@ -2,12 +2,12 @@
   "Assets": [
     {
       "PackageId": "FoxLinkDesktop",
-      "Version": "0.3.12",
+      "Version": "0.3.43",
       "Type": "Full",
-      "FileName": "FoxLinkDesktop-0.3.12-win-x64-full.nupkg",
-      "SHA1": "F0A1B739B78D94D029E360D052A2A61EDF93D8FD",
-      "SHA256": "F41F48E935A8728C9246F3D6E77839F8893C860642FDF86649796290BE86DB19",
-      "Size": 62780247
+      "FileName": "FoxLinkDesktop-0.3.43-win-x64-full.nupkg",
+      "SHA1": "BACB410E818EFF103F0627D4B4D9C7DD783758DE",
+      "SHA256": "B6904FB28EBED4DF7564400B7182ADC72E20CE5D4CE1F483164C6FAB5DCDF5DD",
+      "Size": 63380984
     }
   ]
 }
