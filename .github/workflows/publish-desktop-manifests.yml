@@ -31,7 +31,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/desktop-releases.json"
-      - name: Generate both manifests from the release assets
+      - name: Generate each platform's manifests from its release assets
         run: |
           python3 - <<'PY'
           import hashlib
@@ -55,16 +55,14 @@ jobs:
               version = match[1]
               uploaded = {asset["name"]: asset for asset in release["assets"] if asset["state"] == "uploaded"}
               names = {channel: f"FoxLinkDesktop-{version}-{channel}-full.nupkg" for channel in channels}
-              if all(name in uploaded for name in names.values()):
-                  candidates.append((version_key(version), version, {channel: uploaded[name] for channel, name in names.items()}))
+              assets = {channel: uploaded[name] for channel, name in names.items() if name in uploaded}
+              if assets:
+                  candidates.append((version_key(version), version, assets))
 
-          if not candidates:
-              raise SystemExit("No published vX.Y.Z release has both desktop update packages.")
-          _, version, assets = max(candidates, key=lambda candidate: candidate[0])
           event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
           published_tag = event.get("release", {}).get("tag_name")
           if published_tag and not any(f"v{entry[1]}" == published_tag for entry in candidates):
-              raise SystemExit(f"{published_tag} is missing the required versioned Mac or Windows update package.")
+              raise SystemExit(f"{published_tag} contains no versioned Mac or Windows update package.")
 
           def verify_asset(asset, version):
               filename = asset["name"]
@@ -84,7 +82,13 @@ jobs:
               return filename, size, sha1.hexdigest(), digest
 
           manifests = {}
-          for channel, asset in assets.items():
+          latest_first = sorted(candidates, key=lambda candidate: candidate[0], reverse=True)
+          for channel in channels:
+              latest = next((entry for entry in latest_first if channel in entry[2]), None)
+              if latest is None:
+                  raise SystemExit(f"No published update package for {channel}.")
+              _, version, assets = latest
+              asset = assets[channel]
               path = Path(f"releases.{channel}.json")
               previous = json.loads(path.read_text())["Assets"]
               if any(version_key(entry["Version"]) > version_key(version) for entry in previous):
@@ -105,11 +109,12 @@ jobs:
               }]}
               print(f"Verified {filename} ({size} bytes, SHA-256 {digest}).")
 
-          latest_first = sorted(candidates, key=lambda candidate: candidate[0], reverse=True)
           by_tag = {release["tag_name"]: release for page in releases for release in page}
           for channel, extension in (("osx-arm64", "pkg"), ("win-x64", "exe")):
               installer_path = Path(f"downloads.{channel}.json")
-              for _, installer_version, _ in latest_first:
+              for _, installer_version, assets in latest_first:
+                  if channel not in assets:
+                      continue
                   release = by_tag[f"v{installer_version}"]
                   suffix = f"{channel}-Setup.{extension}"
                   names = (f"FoxLinkDesktop-{installer_version}-{suffix}", f"FoxLinkDesktop-{suffix}")
@@ -131,14 +136,14 @@ jobs:
           for path, manifest in manifests.items():
               path.write_text(json.dumps(manifest, indent=2) + "\n")
           PY
-      - name: Commit the verified pair
+      - name: Commit the verified manifests
         run: |
           git add -- releases.osx-arm64.json releases.win-x64.json
           for file in downloads.osx-arm64.json downloads.win-x64.json; do
             if test -f "$file"; then git add -- "$file"; fi
           done
           if git diff --cached --quiet; then
-            echo "Both manifests already match the published release."
+            echo "The manifests already match the published releases."
           else
             git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Update desktop release manifests'
             git push origin HEAD:main
