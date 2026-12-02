@@ -5,6 +5,10 @@ on:
     types: [published]
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: Published version tag to verify directly, such as v0.3.46
+        type: string
+        default: ''
       deploy_only:
         description: Deploy the manifests already on main
         type: boolean
@@ -12,32 +16,50 @@ on:
 
 permissions: {}
 concurrency:
-  group: ${{ inputs.deploy_only && 'desktop-manifest-pages' || 'desktop-manifest-update' }}
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'release' && github.ref || 'desktop-manifest-update' }}
+  queue: max
 
 jobs:
+  start:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Start the release deployment on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh workflow run publish-desktop-manifests.yml --repo "$GITHUB_REPOSITORY" --ref main -f "release_tag=$RELEASE_TAG"
+
   sync:
-    if: github.event_name == 'release' || !inputs.deploy_only
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
-      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
       - name: Read published desktop releases
+        if: ${{ !inputs.deploy_only }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/desktop-releases.json"
       - name: Generate each platform's manifests from its release assets
+        if: ${{ !inputs.deploy_only }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           python3 - <<'PY'
           import hashlib
           import json
           import os
           import re
+          import subprocess
           from pathlib import Path
           from urllib.request import urlopen
 
@@ -47,9 +69,32 @@ jobs:
 
           release_file = Path(os.environ["RUNNER_TEMP"]) / "desktop-releases.json"
           releases = json.loads(release_file.read_text())
+          by_tag = {release["tag_name"]: release for page in releases for release in page}
+          version_pattern = re.compile(r"v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))")
+
+          previous_by_channel = {
+              channel: json.loads(Path(f"releases.{channel}.json").read_text())["Assets"]
+              for channel in channels
+          }
+          requested_tag = os.environ.get("RELEASE_TAG")
+          tags_to_fetch = {
+              f"v{entry['Version']}"
+              for previous in previous_by_channel.values()
+              for entry in previous
+              if f"v{entry['Version']}" not in by_tag
+          }
+          # The published release can be visible by tag before it appears in the list.
+          if requested_tag:
+              tags_to_fetch.add(requested_tag)
+          for tag in sorted(tags_to_fetch):
+              if not version_pattern.fullmatch(tag):
+                  raise SystemExit(f"Invalid desktop release tag: {tag!r}.")
+              endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{tag}"
+              by_tag[tag] = json.loads(subprocess.check_output(["gh", "api", endpoint]))
+
           candidates = []
-          for release in (release for page in releases for release in page):
-              match = re.fullmatch(r"v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))", release["tag_name"])
+          for release in by_tag.values():
+              match = version_pattern.fullmatch(release["tag_name"])
               if release["draft"] or not match:
                   continue
               version = match[1]
@@ -59,16 +104,24 @@ jobs:
               if assets:
                   candidates.append((version_key(version), version, assets))
 
-          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-          published_tag = event.get("release", {}).get("tag_name")
-          if published_tag and not any(f"v{entry[1]}" == published_tag for entry in candidates):
-              raise SystemExit(f"{published_tag} contains no versioned Mac or Windows update package.")
+          if requested_tag and not any(f"v{entry[1]}" == requested_tag for entry in candidates):
+              raise SystemExit(f"{requested_tag} contains no published Mac or Windows update package.")
 
-          def verify_asset(asset, version):
+          def verify_asset(asset, version, previous=None):
               filename = asset["name"]
               url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/v{version}/{filename}"
               if url != asset["browser_download_url"]:
                   raise SystemExit(f"Unexpected download URL for {filename}.")
+              if (
+                  previous
+                  and previous["Version"] == version
+                  and previous["FileName"] == filename
+                  and previous["Size"] == asset["size"] > 0
+                  and ("SHA1" not in previous or re.fullmatch(r"[0-9A-Fa-f]{40}", previous["SHA1"]))
+                  and re.fullmatch(r"[0-9A-Fa-f]{64}", previous.get("SHA256", ""))
+                  and asset.get("digest") == f"sha256:{previous['SHA256'].lower()}"
+              ):
+                  return filename, previous["Size"], previous.get("SHA1", "").lower(), previous["SHA256"].lower()
               sha1, sha256 = hashlib.sha1(), hashlib.sha256()
               size = 0
               with urlopen(url, timeout=60) as package:
@@ -90,11 +143,15 @@ jobs:
               _, version, assets = latest
               asset = assets[channel]
               path = Path(f"releases.{channel}.json")
-              previous = json.loads(path.read_text())["Assets"]
+              previous = previous_by_channel[channel]
               if any(version_key(entry["Version"]) > version_key(version) for entry in previous):
                   raise SystemExit("Refusing to roll the published desktop version back.")
 
-              filename, size, sha1, digest = verify_asset(asset, version)
+              existing = next(
+                  (entry for entry in previous if entry["Version"] == version and entry.get("SHA1")),
+                  None,
+              )
+              filename, size, sha1, digest = verify_asset(asset, version, existing)
               if any(entry["Version"] == version and entry.get("SHA256", "").lower() != digest for entry in previous):
                   raise SystemExit(f"The bytes of already published version {version} changed for {channel}.")
 
@@ -109,9 +166,9 @@ jobs:
               }]}
               print(f"Verified {filename} ({size} bytes, SHA-256 {digest}).")
 
-          by_tag = {release["tag_name"]: release for page in releases for release in page}
           for channel, extension in (("osx-arm64", "pkg"), ("win-x64", "exe")):
               installer_path = Path(f"downloads.{channel}.json")
+              previous = json.loads(installer_path.read_text()) if installer_path.exists() else None
               for _, installer_version, assets in latest_first:
                   if channel not in assets:
                       continue
@@ -122,9 +179,9 @@ jobs:
                   installer = next((uploaded[name] for name in names if name in uploaded), None)
                   if installer is None:
                       continue
-                  if installer_path.exists() and version_key(json.loads(installer_path.read_text())["Version"]) > version_key(installer_version):
+                  if previous and version_key(previous["Version"]) > version_key(installer_version):
                       break
-                  filename, size, _, digest = verify_asset(installer, installer_version)
+                  filename, size, _, digest = verify_asset(installer, installer_version, previous)
                   manifests[installer_path] = {
                       "Version": installer_version,
                       "FileName": filename,
@@ -137,6 +194,7 @@ jobs:
               path.write_text(json.dumps(manifest, indent=2) + "\n")
           PY
       - name: Commit the verified manifests
+        if: ${{ !inputs.deploy_only }}
         run: |
           git add -- releases.osx-arm64.json releases.win-x64.json
           for file in downloads.osx-arm64.json downloads.win-x64.json; do
@@ -148,22 +206,6 @@ jobs:
             git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Update desktop release manifests'
             git push origin HEAD:main
           fi
-      - name: Start Pages deployment on main
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run publish-desktop-manifests.yml --ref main -f deploy_only=true
-
-  package:
-    if: github.event_name == 'workflow_dispatch' && inputs.deploy_only && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: main
-          persist-credentials: false
       - name: Stage the public manifests
         run: |
           mkdir -p pages-manifests
@@ -176,7 +218,7 @@ jobs:
           path: pages-manifests
 
   deploy:
-    needs: package
+    needs: sync
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
