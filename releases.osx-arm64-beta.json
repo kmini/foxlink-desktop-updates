@@ -1,0 +1,13 @@
+{
+  "Assets": [
+    {
+      "PackageId": "FoxLinkDesktop",
+      "Version": "0.3.55",
+      "Type": "Full",
+      "FileName": "FoxLinkDesktop-0.3.55-osx-arm64-beta-full.nupkg",
+      "SHA1": "56F5D15C618564BD38A0455922E4875827A2342E",
+      "SHA256": "774A850834EA5E8B2EF898D4FDEB60B36C0AE64E8D62204C6D50AC36B7A27854",
+      "Size": 57271440
+    }
+  ]
+}
