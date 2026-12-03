@@ -69,25 +69,31 @@ jobs:
           from pathlib import Path
           from urllib.request import urlopen
 
-          channels = ("osx-arm64", "win-x64")
+          stable_channels = ("osx-arm64", "win-x64")
+          beta_channel = "osx-arm64-beta"
+          channels = (*stable_channels, beta_channel)
+
+          def release_tag(version, channel):
+              return f"v{version}" + ("-beta" if channel == beta_channel else "")
           def version_key(version):
               return tuple(int(part) for part in version.split("."))
 
           release_file = Path(os.environ["RUNNER_TEMP"]) / "desktop-releases.json"
           releases = json.loads(release_file.read_text())
           by_tag = {release["tag_name"]: release for page in releases for release in page}
-          version_pattern = re.compile(r"v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))")
+          version_pattern = re.compile(r"v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(-beta)?")
 
           previous_by_channel = {
-              channel: json.loads(Path(f"releases.{channel}.json").read_text())["Assets"]
+              channel: json.loads(path.read_text())["Assets"] if path.exists() else []
               for channel in channels
+              for path in (Path(f"releases.{channel}.json"),)
           }
           requested_tag = os.environ.get("RELEASE_TAG")
           tags_to_fetch = {
-              f"v{entry['Version']}"
-              for previous in previous_by_channel.values()
+              release_tag(entry["Version"], channel)
+              for channel, previous in previous_by_channel.items()
               for entry in previous
-              if f"v{entry['Version']}" not in by_tag
+              if release_tag(entry["Version"], channel) not in by_tag
           }
           # The published release can be visible by tag before it appears in the list.
           if requested_tag:
@@ -105,17 +111,25 @@ jobs:
                   continue
               version = match[1]
               uploaded = {asset["name"]: asset for asset in release["assets"] if asset["state"] == "uploaded"}
-              names = {channel: f"FoxLinkDesktop-{version}-{channel}-full.nupkg" for channel in channels}
+              release_channels = (beta_channel,) if match[2] else stable_channels
+              names = {channel: f"FoxLinkDesktop-{version}-{channel}-full.nupkg" for channel in release_channels}
               assets = {channel: uploaded[name] for channel, name in names.items() if name in uploaded}
               if assets:
                   candidates.append((version_key(version), version, assets))
 
-          if requested_tag and not any(f"v{entry[1]}" == requested_tag for entry in candidates):
-              raise SystemExit(f"{requested_tag} contains no published Mac or Windows update package.")
+          if requested_tag and not any(
+              release_tag(version, channel) == requested_tag
+              for _, version, assets in candidates
+              for channel in assets
+          ):
+              # Other beta tags (for example Windows) can use a separate distribution flow.
+              if not requested_tag.endswith("-beta"):
+                  raise SystemExit(f"{requested_tag} contains no published Mac or Windows update package.")
 
-          def verify_asset(asset, version, previous=None):
+          def verify_asset(asset, version, previous=None, channel=None):
               filename = asset["name"]
-              url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/v{version}/{filename}"
+              tag = release_tag(version, channel)
+              url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/{filename}"
               if url != asset["browser_download_url"]:
                   raise SystemExit(f"Unexpected download URL for {filename}.")
               if (
@@ -146,6 +160,8 @@ jobs:
           for channel in channels:
               latest = next((entry for entry in latest_first if channel in entry[2]), None)
               if latest is None:
+                  if channel == beta_channel and not previous_by_channel[channel]:
+                      continue
                   raise SystemExit(f"No published update package for {channel}.")
               _, version, assets = latest
               asset = assets[channel]
@@ -158,7 +174,7 @@ jobs:
                   (entry for entry in previous if entry["Version"] == version and entry.get("SHA1")),
                   None,
               )
-              updates[path] = (asset, version, existing, previous)
+              updates[path] = (asset, version, existing, previous, channel)
 
           for channel, extension in (("osx-arm64", "pkg"), ("win-x64", "exe")):
               installer_path = Path(f"downloads.{channel}.json")
@@ -182,8 +198,8 @@ jobs:
           # before writing any of the manifests.
           with ThreadPoolExecutor(max_workers=4) as checker:
               update_checks = {
-                  path: checker.submit(verify_asset, asset, version, existing)
-                  for path, (asset, version, existing, _) in updates.items()
+                  path: checker.submit(verify_asset, asset, version, existing, channel)
+                  for path, (asset, version, existing, _, channel) in updates.items()
               }
               installer_checks = {
                   path: checker.submit(verify_asset, asset, version, previous)
@@ -191,7 +207,7 @@ jobs:
               }
 
           manifests = {}
-          for path, (_, version, _, previous) in updates.items():
+          for path, (_, version, _, previous, _) in updates.items():
               filename, size, sha1, digest = update_checks[path].result()
               if any(entry["Version"] == version and entry.get("SHA256", "").lower() != digest for entry in previous):
                   raise SystemExit(f"The bytes of already published version {version} changed in {path}.")
@@ -223,7 +239,7 @@ jobs:
         if: ${{ !inputs.deploy_only }}
         run: |
           git add -- releases.osx-arm64.json releases.win-x64.json
-          for file in downloads.osx-arm64.json downloads.win-x64.json; do
+          for file in releases.osx-arm64-beta.json downloads.osx-arm64.json downloads.win-x64.json; do
             if test -f "$file"; then git add -- "$file"; fi
           done
           if git diff --cached --quiet; then
